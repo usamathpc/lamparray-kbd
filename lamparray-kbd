@@ -5,11 +5,24 @@ Speaks the standard HID "Lighting and Illumination" protocol (usage page 0x59, H
 a.k.a. Windows Dynamic Lighting) directly over /dev/hidraw*. No dependencies beyond Python 3.
 First confirmed working on the Acer Predator Helios 16 PH16-72 keyboard (USB 05af:666a).
 """
-import argparse, fcntl, glob, json, os, re, struct, subprocess, sys, time
+import argparse, colorsys, errno, fcntl, glob, json, math, os, random, re, shutil, signal, struct, subprocess, sys, time
 
 STATE = os.path.expanduser("~/.config/lamparray-kbd/state.json")
 UDEV_RULE = "/etc/udev/rules.d/70-lamparray-kbd.rules"
 SERVICE = "lamparray-kbd-restore.service"
+ANIM_MODES = ("wave", "rainbow", "breathe", "cycle", "sparkle")
+DIRECTIONS = {
+    "right": "right", "ltr": "right",
+    "left": "left", "rtl": "left",
+    "down": "down", "ttb": "down",
+    "up": "up", "btt": "up",
+    "diag": "diag", "diag-right": "diag", "dr": "diag",
+    "diag-left": "diag-left", "dl": "diag-left",
+    "out": "out", "radial": "out",
+    "in": "in",
+    "chase": "chase", "ring": "chase", "strip": "chase",
+    "chase-rev": "chase-rev", "ring-rev": "chase-rev", "strip-rev": "chase-rev",
+}
 
 # LampArray top-level collection: Usage Page 0x59, Usage 0x01, Collection(Application)
 LAMPARRAY_MAGIC = b"\x05\x59\x09\x01\xa1\x01"
@@ -55,6 +68,15 @@ def parse_color(s):
     sys.exit(f"bad colour '{s}' (use rrggbb or one of {', '.join(COLORS)})")
 
 
+def parse_direction(s):
+    d = DIRECTIONS.get(s.lower())
+    if d is None:
+        raise argparse.ArgumentTypeError(
+            f"bad direction '{s}' (use right, left, up, down, diag, diag-left, out, in, chase, chase-rev)"
+        )
+    return d
+
+
 def parse_descriptor(desc):
     """Walk a HID report descriptor and find the report ID of each LampArray report,
     plus the number of lamp slots in LampMultiUpdate. Report IDs are device-chosen."""
@@ -93,9 +115,14 @@ def parse_descriptor(desc):
     return reports, slots
 
 
+def _hidraw_sort_key(path):
+    m = re.search(r"(\d+)$", path)
+    return (int(m.group(1)), path) if m else (0, path)
+
+
 def discover():
     devs = []
-    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*")):
+    for h in sorted(glob.glob("/sys/class/hidraw/hidraw*"), key=_hidraw_sort_key):
         try:
             uevent = open(h + "/device/uevent").read()
             desc = open(h + "/device/report_descriptor", "rb").read()
@@ -105,13 +132,50 @@ def discover():
             continue
         m = re.search(r"^HID_ID=\w+:(\w+):(\w+)$", uevent, re.M)
         name = re.search(r"^HID_NAME=(.*)$", uevent, re.M)
+        phys = re.search(r"^HID_PHYS=(.*)$", uevent, re.M)
         reports, slots = parse_descriptor(desc)
         if not all(u in reports for u in (U_ATTRS, U_ATTR_REQ, U_ATTR_RESP, U_MULTI, U_RANGE, U_CONTROL)):
             continue
         vid, pid = int(m.group(1), 16), int(m.group(2), 16)
-        devs.append(dict(path="/dev/" + os.path.basename(h), id=f"{vid:04x}:{pid:04x}",
+        vp = f"{vid:04x}:{pid:04x}"
+        iface_m = re.search(r"/input(\d+)$", phys.group(1)) if phys else None
+        devs.append(dict(path="/dev/" + os.path.basename(h), id=vp, vid_pid=vp,
+                         iface=iface_m.group(1) if iface_m else None,
                          name=name.group(1) if name else "?", reports=reports, slots=slots or 8))
+    # Disambiguate devices that expose multiple LampArray interfaces under the same VID:PID.
+    counts = {}
+    for d in devs:
+        counts[d["vid_pid"]] = counts.get(d["vid_pid"], 0) + 1
+    seen_idx = {}
+    for d in devs:
+        vp = d["vid_pid"]
+        if counts[vp] > 1:
+            idx = seen_idx.get(vp, 0)
+            seen_idx[vp] = idx + 1
+            suffix = d["iface"] if d["iface"] is not None else str(idx)
+            d["id"] = f"{vp}:{suffix}"
     return devs
+
+
+def select_devices(devs, selector):
+    if not selector:
+        return [devs[0]]
+    if selector.lower() == "all":
+        return list(devs)
+    picked, seen = [], set()
+    for part in (p.strip() for p in selector.split(",") if p.strip()):
+        matches = [d for d in devs if d["id"] == part or d["path"] == part or os.path.basename(d["path"]) == part]
+        if not matches:
+            matches = [d for d in devs if d["vid_pid"] == part]
+        if not matches:
+            sys.exit(f"device '{part}' not found; run `lamparray-kbd list`")
+        for d in matches:
+            if d["id"] not in seen:
+                seen.add(d["id"])
+                picked.append(d)
+    if not picked:
+        sys.exit("no device selected; run `lamparray-kbd list`")
+    return picked
 
 
 def _ioc(d, nr, size):
@@ -158,13 +222,23 @@ class LampArray:
     def autonomous(self, on):
         self.set(bytes([self.r[U_CONTROL], 1 if on else 0]))
 
-    def fill(self, rgb):
-        self.autonomous(False)
+    def close(self):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def fill(self, rgb, take_control=True):
+        if take_control:
+            self.autonomous(False)
         self.set(bytes([self.r[U_RANGE], 1]) + struct.pack("<HH", 0, self.count - 1) + bytes(rgb) + b"\xff")
 
-    def multi(self, mapping):
+    def multi(self, mapping, take_control=True):
         """mapping: {lamp_id: (r,g,b)}; sends `slots` lamps per LampMultiUpdate report."""
-        self.autonomous(False)
+        if take_control:
+            self.autonomous(False)
         items, n = sorted(mapping.items()), self.dev["slots"]
         for i in range(0, len(items), n):
             chunk = items[i:i + n]
@@ -173,9 +247,39 @@ class LampArray:
             cols = b"".join(bytes(c) + b"\xff" for _, c in chunk) + b"\0" * 4 * (n - len(chunk))
             self.set(bytes([self.r[U_MULTI], len(chunk), 1 if last else 0]) + ids + cols)
 
+    def prepare_frame_buffers(self, lamp_ids, intensities=None):
+        """Pre-allocate LampMultiUpdate buffers for fast per-frame streaming."""
+        n = self.dev["slots"]
+        rid = self.r[U_MULTI]
+        bufs = []
+        for start in range(0, len(lamp_ids), n):
+            chunk = lamp_ids[start:start + n]
+            last = start + n >= len(lamp_ids)
+            buf = bytearray(3 + 2 * n + 4 * n)
+            buf[0] = rid
+            buf[1] = len(chunk)
+            buf[2] = 1 if last else 0
+            for j, lid in enumerate(chunk):
+                struct.pack_into("<H", buf, 3 + 2 * j, lid)
+                inten = intensities[start + j] if intensities is not None else 0xFF
+                buf[3 + 2 * n + 4 * j + 3] = min(255, max(1, inten)) if inten else 0xFF
+            bufs.append((start, len(chunk), 3 + 2 * n, _ioc(3, 0x06, len(buf)), buf))
+        return bufs
+
+    def send_frame(self, bufs, colors):
+        """Stream a full frame using pre-allocated buffers. Caller must set autonomous(False) once."""
+        for start, chunk_len, col_off, ioctl_req, buf in bufs:
+            for j in range(chunk_len):
+                r, g, b = colors[start + j]
+                off = col_off + 4 * j
+                buf[off] = r
+                buf[off + 1] = g
+                buf[off + 2] = b
+            fcntl.ioctl(self.fd, ioctl_req, buf, True)
+
 
 def scale(rgb, pct):
-    return tuple(min(255, round(c * pct / 100)) for c in rgb)
+    return tuple(max(0, min(255, round(c * pct / 100))) for c in rgb)
 
 
 def lerp(a, b, t):
@@ -184,14 +288,328 @@ def lerp(a, b, t):
 
 def load_state():
     try:
-        return json.load(open(STATE))
+        with open(STATE) as f:
+            return json.load(f)
     except (OSError, ValueError):
         return {}
 
 
 def save_state(st):
-    os.makedirs(os.path.dirname(STATE), exist_ok=True)
-    json.dump(st, open(STATE, "w"), indent=1)
+    d = os.path.dirname(STATE)
+    os.makedirs(d, exist_ok=True)
+    tmp = f"{STATE}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE)
+
+
+def pid_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR")
+    if base and os.path.isdir(base):
+        return os.path.join(base, "lamparray-kbd")
+    return os.path.join(os.path.dirname(STATE), "run")
+
+
+def pid_path(dev_id):
+    return os.path.join(pid_dir(), dev_id.replace(":", "_") + ".pid")
+
+
+def write_pid(dev_id, pid):
+    d = pid_dir()
+    os.makedirs(d, exist_ok=True)
+    tmp = f"{pid_path(dev_id)}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        f.write(f"{pid}\n")
+    os.replace(tmp, pid_path(dev_id))
+
+
+def cleanup_pid(dev_id):
+    p = pid_path(dev_id)
+    try:
+        with open(p) as f:
+            if int(f.read().strip()) == os.getpid():
+                os.unlink(p)
+    except (OSError, ValueError):
+        pass
+
+
+def running_pid(dev_id):
+    """Return PID of an active lamparray-kbd animator for dev_id, or None."""
+    p = pid_path(dev_id)
+    try:
+        with open(p) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+    if pid <= 0 or pid == os.getpid():
+        return None
+    try:
+        os.kill(pid, 0)
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmdline = f.read()
+    except OSError:
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+        return None
+    if b"lamparray-kbd" not in cmdline and b"--_animate" not in cmdline:
+        return None
+    return pid
+
+
+def stop_animation(dev_id):
+    pid = running_pid(dev_id)
+    if pid is None:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.02)
+    else:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    p = pid_path(dev_id)
+    try:
+        with open(p) as f:
+            if int(f.read().strip()) == pid:
+                os.unlink(p)
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def start_animation_bg(dev_id):
+    stop_animation(dev_id)
+    cmd = [sys.executable, os.path.abspath(__file__), "-d", dev_id, "--_animate"]
+    if os.environ.get("INVOCATION_ID") and shutil.which("systemd-run"):
+        unit = f"lamparray-kbd-anim-{dev_id.replace(':', '-')}"
+        subprocess.run(["systemctl", "--user", "stop", f"{unit}.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["systemctl", "--user", "reset-failed", f"{unit}.service"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(
+                ["systemd-run", "--user", "--no-block", "--collect",
+                 "--unit", unit,
+                 "--description", f"lamparray-kbd animation ({dev_id})",
+                 "--", *cmd],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    write_pid(dev_id, proc.pid)
+
+
+def sample_cyclic(colors, phase):
+    """Smoothly sample a closed loop of RGB colors for phase in [0, 1)."""
+    if len(colors) == 1:
+        colors = [(0, 0, 0), colors[0]]
+    n = len(colors)
+    pos = (phase % 1.0) * n
+    i = int(pos) % n
+    frac = pos - int(pos)
+    t = 0.5 - 0.5 * math.cos(math.pi * frac)
+    return lerp(colors[i], colors[(i + 1) % n], t)
+
+
+def hsv_rgb(h):
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, 1.0, 1.0)
+    return (round(r * 255), round(g * 255), round(b * 255))
+
+
+def lamp_coords(lamps, direction):
+    """Compute normalized [0, 1] spatial coordinates and motion sign for each lamp."""
+    n = len(lamps)
+    if n == 0:
+        return [], -1.0
+    if direction == "chase":
+        return [i / n for i in range(n)], -1.0
+    if direction == "chase-rev":
+        return [i / n for i in range(n)], 1.0
+    xs = [l["x"] for l in lamps]
+    ys = [l["y"] for l in lamps]
+    min_x, max_x = min(xs), max(xs)
+    min_y, max_y = min(ys), max(ys)
+    span_x, span_y = max_x - min_x, max_y - min_y
+    nxs = [(x - min_x) / span_x for x in xs] if span_x > 0 else [i / max(n - 1, 1) for i in range(n)]
+    nys = [(y - min_y) / span_y for y in ys] if span_y > 0 else [0.5] * n
+
+    if direction == "right":
+        return nxs, -1.0
+    if direction == "left":
+        return nxs, 1.0
+    if direction == "down":
+        return nys, -1.0
+    if direction == "up":
+        return nys, 1.0
+    if direction == "diag":
+        return [(nx + ny) * 0.5 for nx, ny in zip(nxs, nys)], -1.0
+    if direction == "diag-left":
+        return [((1.0 - nx) + ny) * 0.5 for nx, ny in zip(nxs, nys)], -1.0
+    if direction in ("out", "in"):
+        cx, cy = (min_x + max_x) * 0.5, (min_y + max_y) * 0.5
+        rs = [math.hypot(x - cx, y - cy) for x, y in zip(xs, ys)]
+        max_r = max(rs)
+        coords = [r / max_r for r in rs] if max_r > 0 else nxs
+        return coords, (-1.0 if direction == "out" else 1.0)
+    return nxs, -1.0
+
+
+def run_animation(kb, st, dev_id):
+    """Run an animation loop in the current process until SIGTERM/SIGINT or disconnect."""
+    mode = st["mode"]
+    bright = st.get("brightness", 100)
+    speed = float(st.get("speed", 0.35))
+    fps = max(1, int(st.get("fps", 30)))
+    min_dt = max(kb.min_interval / 1_000_000.0, 0.005) if kb.min_interval else 0.01
+    dt = max(1.0 / fps, min_dt)
+
+    running = True
+
+    def _stop(_signum, _frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    write_pid(dev_id, os.getpid())
+
+    try:
+        kb.autonomous(False)
+        errors = 0
+
+        if mode in ("breathe", "cycle"):
+            colors = [tuple(c) for c in st.get("colors", [])]
+            min_level = max(0.0, min(1.0, float(st.get("min_level", 0)) / 100.0))
+            last_rgb = None
+            while running:
+                frame_start = time.monotonic()
+                # Use the shared system monotonic clock so animations across multiple devices stay in phase.
+                elapsed = frame_start
+                if mode == "breathe":
+                    pos = elapsed * speed
+                    c = colors[int(pos) % len(colors)]
+                    phase = pos - int(pos)
+                    w = (0.5 - 0.5 * math.cos(2.0 * math.pi * phase)) ** 1.5
+                    level = min_level + (1.0 - min_level) * w
+                    rgb = scale(c, bright * level)
+                else:
+                    phase = elapsed * speed
+                    base_rgb = sample_cyclic(colors, phase) if colors else hsv_rgb(phase)
+                    rgb = scale(base_rgb, bright)
+                if rgb != last_rgb:
+                    try:
+                        kb.fill(rgb, take_control=False)
+                        last_rgb = rgb
+                        errors = 0
+                    except OSError as e:
+                        if e.errno in (errno.ENODEV, errno.ENXIO, errno.EBADF):
+                            break
+                        errors += 1
+                        if errors >= 5:
+                            break
+                        time.sleep(0.2)
+                        continue
+                sleep_s = dt - (time.monotonic() - frame_start)
+                if sleep_s > 0 and running:
+                    time.sleep(sleep_s)
+        else:
+            lamps = kb.lamps()
+            bufs = kb.prepare_frame_buffers(
+                [l["id"] for l in lamps],
+                [l.get("levels", (255, 255, 255, 255))[3] for l in lamps],
+            )
+            n_lamps = len(lamps)
+            last_frame = None
+
+            if mode in ("wave", "rainbow"):
+                direction = st.get("direction", "right")
+                scale_f = float(st.get("scale", 1.0))
+                colors = [tuple(c) for c in st.get("colors", [])]
+                coords, sign = lamp_coords(lamps, direction)
+                scaled_coords = [c * scale_f for c in coords]
+            elif mode == "sparkle":
+                base = tuple(st["base"])
+                accents = [tuple(c) for c in st["colors"]]
+                density = max(0.01, float(st.get("density", 0.25)))
+                active = [None] * n_lamps  # (start_t, duration, color)
+                rng = random.Random()
+                now_init = time.monotonic()
+                base_dur = 1.2 / max(abs(speed), 0.05)
+                init_prob = min(0.4, density * 0.5)
+                for idx in range(n_lamps):
+                    if rng.random() < init_prob:
+                        dur = base_dur * rng.uniform(0.6, 1.5)
+                        active[idx] = (now_init - rng.uniform(0.0, dur), dur, rng.choice(accents))
+
+            while running:
+                frame_start = time.monotonic()
+                elapsed = frame_start
+                if mode == "wave":
+                    shift = sign * elapsed * speed
+                    frame = [scale(sample_cyclic(colors, sc + shift), bright) for sc in scaled_coords]
+                elif mode == "rainbow":
+                    shift = sign * elapsed * speed
+                    frame = [scale(hsv_rgb(sc + shift), bright) for sc in scaled_coords]
+                elif mode == "sparkle":
+                    frame = [None] * n_lamps
+                    spawn_prob = min(0.5, density * max(abs(speed), 0.05) * dt)
+                    base_dur = 1.2 / max(abs(speed), 0.05)
+                    for idx in range(n_lamps):
+                        ev = active[idx]
+                        if ev is not None:
+                            s_t, dur, col = ev
+                            prog = (elapsed - s_t) / dur
+                            if prog >= 1.0:
+                                active[idx] = None
+                                frame[idx] = scale(base, bright)
+                            else:
+                                w = math.sin(math.pi * prog)
+                                frame[idx] = scale(lerp(base, col, w), bright)
+                        else:
+                            if rng.random() < spawn_prob:
+                                dur = base_dur * rng.uniform(0.6, 1.5)
+                                active[idx] = (elapsed, dur, rng.choice(accents))
+                            frame[idx] = scale(base, bright)
+
+                if frame != last_frame:
+                    try:
+                        kb.send_frame(bufs, frame)
+                        last_frame = frame
+                        errors = 0
+                    except OSError as e:
+                        if e.errno in (errno.ENODEV, errno.ENXIO, errno.EBADF):
+                            break
+                        errors += 1
+                        if errors >= 5:
+                            break
+                        time.sleep(0.2)
+                        continue
+                sleep_s = dt - (time.monotonic() - frame_start)
+                if sleep_s > 0 and running:
+                    time.sleep(sleep_s)
+    finally:
+        cleanup_pid(dev_id)
+        kb.close()
 
 
 def apply(kb, st):
@@ -227,37 +645,96 @@ def udev_rule_text(devs):
     lines = ["# HID LampArray devices - generated by `lamparray-kbd install-udev`.",
              "# uaccess: let the logged-in user open the hidraw node; SYSTEMD_USER_WANTS: re-apply lighting",
              "# whenever the device (re)enumerates, e.g. after resume from suspend."]
+    seen = set()
     for d in devs:
-        vid, pid = d["id"].split(":")
+        vp = d["vid_pid"]
+        if vp in seen:
+            continue
+        seen.add(vp)
+        vid, pid = vp.split(":")
         lines.append(f'SUBSYSTEM=="hidraw", ATTRS{{idVendor}}=="{vid}", ATTRS{{idProduct}}=="{pid}", '
                      f'TAG+="uaccess", TAG+="systemd", ENV{{SYSTEMD_USER_WANTS}}="{SERVICE}"')
     return "\n".join(lines) + "\n"
 
 
+def add_anim_args(parser, default_speed=0.35, has_dir=False, has_scale=False):
+    if has_dir:
+        parser.add_argument("--dir", "--direction", dest="direction", type=parse_direction,
+                            default="right", metavar="DIR",
+                            help="direction: right (default), left, up, down, diag, diag-left, out, in, chase, chase-rev")
+    parser.add_argument("--speed", type=float, default=default_speed,
+                        help=f"animation speed in cycles/sec (default {default_speed})")
+    if has_scale:
+        parser.add_argument("--scale", type=float, default=1.0,
+                            help="wave density across device (default 1.0)")
+    parser.add_argument("--fps", type=int, default=30,
+                        help="target frames per second (default 30, capped by device)")
+    parser.add_argument("--fg", "--foreground", dest="fg", action="store_true",
+                        help="run in the foreground instead of backgrounding")
+
+
 def main():
     p = argparse.ArgumentParser(prog="lamparray-kbd", description=__doc__.split("\n")[0],
                                 epilog="colours: rrggbb, rgb, or " + " ".join(COLORS))
-    p.add_argument("-d", "--device", metavar="VID:PID", help="select device (default: first found)")
+    p.add_argument("-d", "--device", metavar="ID|all",
+                   help="device ID, comma-separated IDs, /dev/hidrawN, or 'all' (default: first found)")
     p.add_argument("-b", "--brightness", type=int, metavar="PCT", help="0-100, default 100 (remembered)")
-    sp = p.add_subparsers(dest="cmd", required=True)
+    p.add_argument("--_animate", action="store_true", help=argparse.SUPPRESS)
+    sp = p.add_subparsers(dest="cmd")
     sp.add_parser("list", help="list HID LampArray devices")
     sp.add_parser("info", help="show device attributes and every lamp with its key name and position")
     sp.add_parser("auto", help="hand control back to the device firmware (built-in effects)")
     sp.add_parser("off", help="all lamps off")
+    sp.add_parser("stop", help="stop any running animation on the device(s)")
     sp.add_parser("restore", help="re-apply the last saved lighting to every present device (used by systemd)")
     s = sp.add_parser("solid", help="one colour on every lamp"); s.add_argument("color")
-    s = sp.add_parser("gradient", help="left-to-right gradient through 2+ colours"); s.add_argument("colors", nargs="+")
+    s = sp.add_parser("gradient", help="static left-to-right gradient through 2+ colours"); s.add_argument("colors", nargs="+")
     s = sp.add_parser("zones", help="split the device into N left-to-right zones"); s.add_argument("colors", nargs="+")
     s = sp.add_parser("keys", help="per-key colours over a base colour, e.g. keys 202020 w=red a=red s=red d=red")
     s.add_argument("base"); s.add_argument("pairs", nargs="+", metavar="KEY=COLOR")
+
+    s = sp.add_parser("wave", help="animated flowing gradient across the device")
+    s.add_argument("colors", nargs="+")
+    add_anim_args(s, default_speed=0.35, has_dir=True, has_scale=True)
+
+    s = sp.add_parser("rainbow", help="animated rainbow wave across the device")
+    add_anim_args(s, default_speed=0.35, has_dir=True, has_scale=True)
+
+    s = sp.add_parser("breathe", help="smooth breathing glow through 1+ colours")
+    s.add_argument("colors", nargs="+")
+    s.add_argument("--min", dest="min_level", type=int, default=0, metavar="PCT",
+                   help="minimum brightness %% at trough (0-100, default 0)")
+    add_anim_args(s, default_speed=0.25)
+
+    s = sp.add_parser("cycle", help="smooth whole-device colour cycle (rainbow if no colours given)")
+    s.add_argument("colors", nargs="*")
+    add_anim_args(s, default_speed=0.15)
+
+    s = sp.add_parser("sparkle", help="twinkling lamps over a base colour, e.g. sparkle 050520 cyan white")
+    s.add_argument("base")
+    s.add_argument("colors", nargs="+")
+    s.add_argument("--density", type=float, default=0.25, help="twinkle density (default 0.25)")
+    add_anim_args(s, default_speed=1.0)
+
     sp.add_parser("udev-rule", help="print a udev rule for the detected devices")
     sp.add_parser("install-udev", help=f"write {UDEV_RULE} for the detected devices and reload udev (root)")
     a = p.parse_args()
+    if a._animate:
+        a.cmd = "_animate"
+    elif not a.cmd:
+        p.error("the following arguments are required: cmd")
 
     devs = discover()
     if a.cmd == "list":
+        saved = load_state().get("devices", {})
+        id_w = max((len(d["id"]) for d in devs), default=9)
         for d in devs:
-            print(f"{d['id']}  {d['path']:<14} {d['name']}  (reports {', '.join(f'{k:#04x}->{v:#04x}' for k, v in sorted(d['reports'].items()))}, {d['slots']} slots/multi-update)")
+            pid = running_pid(d["id"])
+            status = ""
+            if pid is not None:
+                mode = saved.get(d["id"], {}).get("mode", "anim")
+                status = f"  [running: {mode}, pid {pid}]"
+            print(f"{d['id']:<{id_w}}  {d['path']:<14} {d['name']}  (reports {', '.join(f'{k:#04x}->{v:#04x}' for k, v in sorted(d['reports'].items()))}, {d['slots']} slots/multi-update){status}")
         if not devs:
             print("no HID LampArray devices found")
         return
@@ -271,47 +748,131 @@ def main():
         open(UDEV_RULE, "w").write(udev_rule_text(devs))
         subprocess.run(["udevadm", "control", "--reload-rules"], check=True)
         subprocess.run(["udevadm", "trigger", "--subsystem-match=hidraw", "--action=add"], check=True)
-        print(f"wrote {UDEV_RULE} for: " + ", ".join(d["id"] for d in devs)); return
+        print(f"wrote {UDEV_RULE} for: " + ", ".join(dict.fromkeys(d["vid_pid"] for d in devs))); return
     if a.cmd == "restore":
         st = load_state().get("devices", {})
         for d in devs:
-            if d["id"] in st:
-                apply(LampArray(d, soft=True), st[d["id"]])
+            dev_st = st.get(d["id"]) or st.get(d["vid_pid"])
+            if dev_st:
+                if dev_st.get("mode") in ANIM_MODES:
+                    start_animation_bg(d["id"])
+                else:
+                    stop_animation(d["id"])
+                    kb = LampArray(d, soft=True)
+                    try:
+                        apply(kb, dev_st)
+                    finally:
+                        kb.close()
         return
 
     if not devs:
         sys.exit("no HID LampArray devices found (try `lamparray-kbd list` as root to rule out permissions)")
-    dev = next((d for d in devs if d["id"] == a.device), None) if a.device else devs[0]
-    if dev is None:
-        sys.exit(f"device {a.device} not found; run `lamparray-kbd list`")
-    kb = LampArray(dev)
+    targets = select_devices(devs, a.device)
 
-    if a.cmd == "info":
-        print(f"{dev['id']} {dev['name']} ({dev['path']}): kind={KINDS.get(kb.kind, kb.kind)} lamps={kb.count} "
-              f"size={kb.w/1000:.0f}x{kb.h/1000:.0f}x{kb.d/1000:.0f}mm min_update={kb.min_interval/1000:.0f}ms")
-        for l in kb.lamps():
-            print(f"{l['id']:3d}  {l['name']:<12} x={l['x']/1000:6.1f}mm y={l['y']/1000:5.1f}mm "
-                  f"levels=R{l['levels'][0]}/G{l['levels'][1]}/B{l['levels'][2]}/I{l['levels'][3]} "
-                  f"purposes={l['purposes']} latency={l['latency']}us")
+    if a.cmd == "stop":
+        state = load_state()
+        devices_state = state.get("devices", {})
+        changed = False
+        stopped_ids = []
+        for dev in targets:
+            if stop_animation(dev["id"]):
+                stopped_ids.append(dev["id"])
+            dev_st = devices_state.get(dev["id"])
+            if dev_st and dev_st.get("mode") in ANIM_MODES:
+                del devices_state[dev["id"]]
+                changed = True
+        if changed:
+            save_state(state)
+        if stopped_ids:
+            print("stopped animation on: " + ", ".join(stopped_ids))
+        else:
+            print("no animation running")
         return
 
-    state = load_state(); state.setdefault("devices", {})
-    prev = state["devices"].get(dev["id"], {})
-    st = {"brightness": a.brightness if a.brightness is not None else prev.get("brightness", 100)}
+    if a.cmd == "_animate":
+        dev = targets[0]
+        saved = load_state().get("devices", {})
+        dev_st = saved.get(dev["id"]) or saved.get(dev["vid_pid"])
+        if not dev_st or dev_st.get("mode") not in ANIM_MODES:
+            return
+        kb = LampArray(dev, soft=True)
+        run_animation(kb, dev_st, dev["id"])
+        return
+
+    if a.cmd == "info":
+        for dev in targets:
+            kb = LampArray(dev)
+            try:
+                print(f"{dev['id']} {dev['name']} ({dev['path']}): kind={KINDS.get(kb.kind, kb.kind)} lamps={kb.count} "
+                      f"size={kb.w/1000:.0f}x{kb.h/1000:.0f}x{kb.d/1000:.0f}mm min_update={kb.min_interval/1000:.0f}ms")
+                for l in kb.lamps():
+                    print(f"{l['id']:3d}  {l['name']:<12} x={l['x']/1000:6.1f}mm y={l['y']/1000:5.1f}mm "
+                          f"levels=R{l['levels'][0]}/G{l['levels'][1]}/B{l['levels'][2]}/I{l['levels'][3]} "
+                          f"purposes={l['purposes']} latency={l['latency']}us")
+            finally:
+                kb.close()
+        return
+
+    if a.cmd in ANIM_MODES and a.fg and len(targets) > 1:
+        sys.exit("--fg can only be used with a single device (omit --fg to animate multiple devices in the background)")
+
+    base_st = {}
     if a.cmd == "auto":
-        st["mode"] = "auto"
+        base_st["mode"] = "auto"
     elif a.cmd == "off":
-        st.update(mode="solid", color=(0, 0, 0))
+        base_st.update(mode="solid", color=(0, 0, 0))
     elif a.cmd == "solid":
-        st.update(mode="solid", color=parse_color(a.color))
+        base_st.update(mode="solid", color=parse_color(a.color))
     elif a.cmd in ("gradient", "zones"):
-        st.update(mode=a.cmd, colors=[parse_color(c) for c in a.colors])
+        base_st.update(mode=a.cmd, colors=[parse_color(c) for c in a.colors])
     elif a.cmd == "keys":
-        st.update(mode="keys", base=parse_color(a.base),
-                  keys={k.lower(): parse_color(v) for k, v in (pair.split("=", 1) for pair in a.pairs)})
-    apply(kb, st)
-    state["devices"][dev["id"]] = st
-    save_state(state)
+        base_st.update(mode="keys", base=parse_color(a.base),
+                       keys={k.lower(): parse_color(v) for k, v in (pair.split("=", 1) for pair in a.pairs)})
+    elif a.cmd in ANIM_MODES:
+        if a.fps < 1:
+            sys.exit("--fps must be >= 1")
+        base_st.update(mode=a.cmd, speed=a.speed, fps=a.fps)
+        if a.cmd in ("wave", "rainbow"):
+            if a.scale <= 0:
+                sys.exit("--scale must be > 0")
+            base_st.update(direction=a.direction, scale=a.scale)
+        if a.cmd in ("wave", "breathe", "cycle"):
+            base_st["colors"] = [parse_color(c) for c in a.colors]
+        if a.cmd == "breathe":
+            if not 0 <= a.min_level <= 100:
+                sys.exit("--min must be between 0 and 100")
+            base_st["min_level"] = a.min_level
+        if a.cmd == "sparkle":
+            if a.density <= 0:
+                sys.exit("--density must be > 0")
+            base_st.update(base=parse_color(a.base), colors=[parse_color(c) for c in a.colors], density=a.density)
+
+    state = load_state(); state.setdefault("devices", {})
+    if base_st["mode"] in ANIM_MODES:
+        for dev in targets:
+            stop_animation(dev["id"])
+            prev = state["devices"].get(dev["id"], {})
+            st = dict(base_st, brightness=a.brightness if a.brightness is not None else prev.get("brightness", 100))
+            kb = LampArray(dev)
+            state["devices"][dev["id"]] = st
+            save_state(state)
+            if a.fg:
+                run_animation(kb, st, dev["id"])
+            else:
+                kb.close()
+                start_animation_bg(dev["id"])
+    else:
+        for dev in targets:
+            stop_animation(dev["id"])
+            prev = state["devices"].get(dev["id"], {})
+            st = dict(base_st, brightness=a.brightness if a.brightness is not None else prev.get("brightness", 100))
+            kb = LampArray(dev)
+            try:
+                apply(kb, st)
+            finally:
+                kb.close()
+            state["devices"][dev["id"]] = st
+        save_state(state)
 
 
 if __name__ == "__main__":
